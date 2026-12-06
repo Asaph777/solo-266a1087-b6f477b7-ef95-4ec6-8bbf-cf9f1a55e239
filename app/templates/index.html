@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>单跳 PFC 水线试配</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --red:#cf222e; --green:#1a7f37; --blue:#0969da; --amber:#9a6700; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; color:#1f2328; background:var(--bg); }
+  header { background:#0d1117; color:#fff; padding:16px 24px; }
+  header h1 { margin:0 0 4px; font-size:18px; }
+  header p { margin:0; color:#9da7b3; font-size:12px; }
+  main { max-width:1180px; margin:20px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:8px; padding:16px 20px; margin-bottom:18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }
+  label { display:block; font-size:12px; color:#57606a; margin-bottom:4px; }
+  input[type=number], input[type=text] { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:6px; font-size:14px; }
+  .hint { font-size:11px; color:#8c959f; margin-top:2px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:14px; }
+  button { padding:8px 18px; border-radius:6px; border:1px solid var(--bd); background:#f6f8fa; cursor:pointer; font-size:14px; }
+  button.primary { background:var(--blue); border-color:var(--blue); color:#fff; }
+  button:hover { filter:brightness(0.96); }
+  .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .metric { border:1px solid var(--bd); border-radius:8px; padding:10px 14px; background:#fbfdff; }
+  .metric .k { font-size:12px; color:#57606a; }
+  .metric .v { font-size:22px; font-weight:600; }
+  .ok { color:var(--green); } .bad { color:var(--red); } .warn { color:var(--amber); }
+  .banner { border-radius:8px; padding:12px 16px; margin-bottom:14px; font-size:13px; }
+  .banner.success { background:#dafbe1; border:1px solid #aceebb; }
+  .banner.fail { background:#ffebe9; border:1px solid #ff8182; }
+  .banner.info { background:#ddf4ff; border:1px solid #54aeff; }
+  .tablewrap { overflow-x:auto; max-height:520px; overflow-y:auto; border:1px solid var(--bd); border-radius:8px; }
+  table { border-collapse:collapse; width:100%; font-size:12px; white-space:nowrap; }
+  th,td { border:1px solid var(--bd); padding:5px 8px; text-align:center; }
+  th { background:#f0f3f6; position:sticky; top:0; z-index:1; }
+  tr.drop td { background:#ffebe9; }
+  tr.pause td { background:#fff8c5; }
+  tr.resume td { background:#dafbe1; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; }
+  .tag.pause { background:#fff8c5; color:var(--amber); border:1px solid #d4a72c; }
+  .tag.resume { background:#dafbe1; color:var(--green); border:1px solid #2da44e; }
+  .err { color:var(--red); font-size:13px; }
+  .hidden { display:none; }
+  code { background:#eff1f3; padding:1px 5px; border-radius:4px; }
+  .legend { font-size:12px; color:#57606a; margin:8px 0 0; }
+  .legend span { margin-right:14px; }
+  .swatch { display:inline-block; width:11px; height:11px; border-radius:2px; vertical-align:middle; margin-right:3px; border:1px solid #aaa; }
+</style>
+</head>
+<body>
+<header>
+  <h1>单跳 PFC 水线试配（Flask 离散拍仿真）</h1>
+  <p>每拍顺序：上游接收控制信号 → 上游按 S 发帧（暂停则留滞）→ 数据经 D 拍延迟入队（溢出记丢帧）→ 按 R 出队 → 出队后按 H/L 发 PAUSE/RESUME，信号同样延迟 D 拍</p>
+</header>
+<main>
+  <div class="card">
+    <h2>链路与流量参数</h2>
+    <div class="grid">
+      <div>
+        <label>接收队列容量 C（帧）</label>
+        <input type="number" id="capacity" value="8" min="1" max="5000">
+      </div>
+      <div>
+        <label>每拍发送帧数上限 S</label>
+        <input type="number" id="send_rate" value="3" min="1" max="100000">
+      </div>
+      <div>
+        <label>每拍出队帧数上限 R</label>
+        <input type="number" id="drain_rate" value="1" min="0" max="100000">
+      </div>
+      <div>
+        <label>单程延迟拍数 D（数据/信号同延迟）</label>
+        <input type="number" id="delay" value="2" min="1" max="100000">
+      </div>
+      <div style="grid-column:1/-1">
+        <label>各拍进入上游的帧数（逗号分隔，第 1 个数为第 1 拍）</label>
+        <input type="text" id="arrivals" value="4,6,0,0,0,0">
+        <div class="hint">示例：<code>4,6,0,0,0,0</code> 表示第 1 拍上游进入 4 帧、第 2 拍进入 6 帧，之后无新帧</div>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="btn-search">自动搜索无损水线</button>
+      <button id="btn-example-ok">填入：有解示例</button>
+      <button id="btn-example-fail">填入：无解示例（容量不足）</button>
+      <button id="btn-example-r0">填入：无解示例（R=0）</button>
+    </div>
+  </div>
+
+  <div id="errors" class="hidden"></div>
+
+  <div id="result-panel" class="card hidden">
+    <h2>自动搜索结果</h2>
+    <div id="result-banner"></div>
+    <div id="result-body"></div>
+  </div>
+
+  <div class="card">
+    <h2>手动试配一对水线</h2>
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
+      <div>
+        <label>高水线 H（出队后 q ≥ H 发 PAUSE）</label>
+        <input type="number" id="trial_H" value="3" min="1">
+      </div>
+      <div>
+        <label>低水线 L（暂停态中 q ≤ L 发 RESUME，需 L &lt; H）</label>
+        <input type="number" id="trial_L" value="0" min="0">
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="btn-trial">运行手动试配</button>
+    </div>
+    <div id="trial-body"></div>
+  </div>
+
+  <div id="replay-panel" class="card hidden">
+    <h2 id="replay-title">逐拍回放</h2>
+    <p class="legend">
+      <span><i class="swatch" style="background:#fff8c5"></i>本拍发出 PAUSE</span>
+      <span><i class="swatch" style="background:#dafbe1"></i>本拍发出 RESUME</span>
+      <span><i class="swatch" style="background:#ffebe9"></i>本拍发生丢帧</span>
+    </p>
+    <div id="replay-body"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function collectParams() {
+  return {
+    capacity: $("capacity").value,
+    send_rate: $("send_rate").value,
+    drain_rate: $("drain_rate").value,
+    delay: $("delay").value,
+    arrivals: $("arrivals").value,
+  };
+}
+
+function showErrors(errs) {
+  const box = $("errors");
+  box.className = "card";
+  box.innerHTML = '<div class="banner fail"><b>输入有误：</b><ul style="margin:6px 0 0;padding-left:18px">'
+    + errs.map(e => `<li>${escapeHtml(e)}</li>`).join("") + "</ul></div>";
+}
+function clearErrors() { $("errors").className = "hidden"; $("errors").innerHTML = ""; }
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+function metricsHtml(r, watermarks) {
+  const cls = r.feasible ? "ok" : "bad";
+  const label = r.feasible ? "无损出队 ✓" : "存在丢帧 ✗";
+  let wm = "";
+  if (watermarks) wm = `<div class="metric"><div class="k">试配水线 (L, H)</div><div class="v">(${watermarks.L}, ${watermarks.H})</div></div>`;
+  return `<div class="metrics">
+    ${wm}
+    <div class="metric"><div class="k">结论</div><div class="v ${cls}" style="font-size:17px">${label}</div></div>
+    <div class="metric"><div class="k">队列峰值（帧）</div><div class="v">${r.peak_queue}</div></div>
+    <div class="metric"><div class="k">PAUSE 次数</div><div class="v">${r.pause_events}</div></div>
+    <div class="metric"><div class="k">最后出队时刻（拍）</div><div class="v">${r.last_dequeue_tick ?? "—"}</div></div>
+    <div class="metric"><div class="k">累计丢帧</div><div class="v ${r.dropped ? 'bad' : ''}">${r.dropped}</div></div>
+    <div class="metric"><div class="k">仿真总拍数</div><div class="v">${r.horizon}</div></div>
+  </div>`;
+}
+
+function replayTable(replay) {
+  const head = ["拍号","到达上游的信号","上游状态","本拍新帧","上游可发(含滞留)","上游发出","上游滞留","链路在途(拍末)","到达队列帧","入队前占用","本拍丢帧","入队后占用","本拍出队","出队后占用","本拍发出信号","信号到达拍"];
+  const rows = replay.map(r => {
+    const cls = r.dropped > 0 ? "drop" : (r.emit === "PAUSE" ? "pause" : (r.emit === "RESUME" ? "resume" : ""));
+    const sigTag = r.sig_in === "PAUSE" ? '<span class="tag pause">PAUSE</span>'
+      : r.sig_in === "RESUME" ? '<span class="tag resume">RESUME</span>' : "";
+    const emitTag = r.emit === "PAUSE" ? '<span class="tag pause">PAUSE</span>'
+      : r.emit === "RESUME" ? '<span class="tag resume">RESUME</span>' : "";
+    return `<tr class="${cls}">
+      <td><b>${r.tick}</b></td><td>${sigTag}</td>
+      <td>${r.up_paused ? "暂停" : "发送"}</td>
+      <td>${r.new_in}</td><td>${r.up_offered}</td><td>${r.up_sent}</td>
+      <td>${r.up_backlog_after}</td><td>${r.in_flight_after}</td>
+      <td>${r.link_in}</td><td>${r.q_before_in}</td>
+      <td class="${r.dropped ? 'bad' : ''}">${r.dropped}</td>
+      <td>${r.q_after_in}</td><td>${r.deq}</td><td>${r.q_after_deq}</td>
+      <td>${emitTag}</td><td>${r.emit_due ?? ""}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="tablewrap"><table><thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+async function postJSON(url, body) {
+  const resp = await fetch(url, {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  return resp.json();
+}
+
+$("btn-search").addEventListener("click", async () => {
+  clearErrors();
+  const data = await postJSON("/api/search", collectParams());
+  if (!data.ok) { showErrors(data.errors); return; }
+  $("result-panel").classList.remove("hidden");
+  $("replay-panel").classList.remove("hidden");
+  if (data.feasible) {
+    const r = data.result;
+    $("result-banner").innerHTML = `<div class="banner success">
+      <b>找到无损水线：低水线 L = ${data.L}，高水线 H = ${data.H}</b><br>
+      可行高水线范围（L=0 扫描）：H ∈ {${data.feasible_H.join(", ")}}；
+      理论无损所需最小队列峰值为 ${data.min_capacity_needed} 帧，当前容量 ${r.params.C} 帧。
+    </div>`;
+    $("result-body").innerHTML = metricsHtml(r, {L: data.L, H: data.H});
+    $("replay-title").textContent = `逐拍回放（自动搜索结果：L=${data.L}, H=${data.H}）`;
+    $("replay-body").innerHTML = replayTable(r.replay);
+    $("trial_L").value = data.L; $("trial_H").value = data.H;
+  } else {
+    const f = data.failure;
+    $("result-banner").innerHTML = `<div class="banner fail">
+      <b>无解：不存在能让这批帧无损出队的水线。</b><br>${escapeHtml(data.reason)}
+    </div>`;
+    $("result-body").innerHTML = metricsHtml(f, null)
+      + `<p class="err" style="margin-top:10px">失败回放（最保守水线 L=${f.params.L}, H=${f.params.H}，首次丢帧发生在第 ${f.overflow_tick} 拍）：</p>`;
+    $("replay-title").textContent = "失败逐拍回放";
+    $("replay-body").innerHTML = replayTable(f.replay);
+  }
+});
+
+$("btn-trial").addEventListener("click", async () => {
+  clearErrors();
+  const body = Object.assign(collectParams(), {
+    low_watermark: $("trial_L").value, high_watermark: $("trial_H").value,
+  });
+  const data = await postJSON("/api/trial", body);
+  if (!data.ok) { showErrors(data.errors); return; }
+  $("replay-panel").classList.remove("hidden");
+  const r = data.result;
+  $("trial-body").innerHTML = metricsHtml(r, {L: r.params.L, H: r.params.H})
+    + (r.reason ? `<p class="err" style="margin-top:8px">${escapeHtml(r.reason)}</p>` : "");
+  $("replay-title").textContent = `逐拍回放（手动试配：L=${r.params.L}, H=${r.params.H}）`;
+  $("replay-body").innerHTML = replayTable(r.replay);
+});
+
+function fillExample(vals) {
+  for (const [k, v] of Object.entries(vals)) $(k).value = v;
+}
+$("btn-example-ok").addEventListener("click", () => fillExample(
+  {capacity:8, send_rate:3, drain_rate:1, delay:2, arrivals:"4,6,0,0,0,0"}));
+$("btn-example-fail").addEventListener("click", () => fillExample(
+  {capacity:5, send_rate:3, drain_rate:1, delay:2, arrivals:"10,0,0,0,0,0"}));
+$("btn-example-r0").addEventListener("click", () => fillExample(
+  {capacity:5, send_rate:3, drain_rate:0, delay:1, arrivals:"2,2,2,0,0"}));
+</script>
+</body>
+</html>

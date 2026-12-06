@@ -1,0 +1,8 @@
+services:
+  pfc-waterline:
+    build: .
+    image: pfc-waterline:latest
+    container_name: pfc-waterline
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
