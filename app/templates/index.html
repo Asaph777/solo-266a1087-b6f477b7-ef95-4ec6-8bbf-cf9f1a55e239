@@ -41,6 +41,15 @@
   .tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; }
   .tag.pause { background:#fff8c5; color:var(--amber); border:1px solid #d4a72c; }
   .tag.resume { background:#dafbe1; color:var(--green); border:1px solid #2da44e; }
+  .tag.link { cursor:pointer; text-decoration:underline dotted; }
+  .tag.link:hover { filter:brightness(0.93); }
+  .pager { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:10px 0; font-size:13px; }
+  .pager button { padding:5px 14px; font-size:13px; }
+  .pager input { width:90px; padding:5px 8px; }
+  .pager .info { color:#57606a; }
+  tr.flash td { animation: flashrow 1.6s ease; }
+  @keyframes flashrow { 0%,60% { background:#b6e3ff; } 100% { background:transparent; } }
+  .sigmsg { border-radius:8px; padding:10px 14px; margin:8px 0; font-size:13px; border:1px solid #54aeff; background:#ddf4ff; }
   .err { color:var(--red); font-size:13px; }
   .hidden { display:none; }
   code { background:#eff1f3; padding:1px 5px; border-radius:4px; }
@@ -120,13 +129,30 @@
       <span><i class="swatch" style="background:#fff8c5"></i>本拍发出 PAUSE</span>
       <span><i class="swatch" style="background:#dafbe1"></i>本拍发出 RESUME</span>
       <span><i class="swatch" style="background:#ffebe9"></i>本拍发生丢帧</span>
+      <span>手动试配下，点回放中的 PAUSE / RESUME 标签可跳到该信号送达上游的拍；未送达时显示原因。</span>
     </p>
+    <div id="replay-pager" class="pager hidden">
+      <button id="pg-first" type="button">首页</button>
+      <button id="pg-prev" type="button">上一页</button>
+      <span class="info" id="pg-info"></span>
+      <button id="pg-next" type="button">下一页</button>
+      <button id="pg-last" type="button">末页</button>
+      <span class="info">跳到拍号</span>
+      <input type="number" id="pg-jump" min="1" placeholder="拍号">
+      <button id="pg-jump-btn" type="button">跳转</button>
+      <span class="info" id="pg-size-note"></span>
+    </div>
+    <div id="replay-sigmsg"></div>
     <div id="replay-body"></div>
   </div>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
+
+// 手动试配的分页状态：各页都用本轮提交的参数重新请求
+var trialState = null;
+let jumpTick = null;   // 切页后要高亮并滚动到的拍号
 
 function collectParams() {
   return {
@@ -163,15 +189,24 @@ function metricsHtml(r, watermarks) {
   </div>`;
 }
 
-function replayTable(replay) {
+function replayTable(replay, paged) {
   const head = ["拍号","到达上游的信号","上游状态","本拍新帧","上游可发(含滞留)","上游发出","上游滞留","链路在途(拍末)","到达队列帧","入队前占用","本拍丢帧","入队后占用","本拍出队","出队后占用","本拍发出信号","信号到达拍"];
   const rows = replay.map(r => {
     const cls = r.dropped > 0 ? "drop" : (r.emit === "PAUSE" ? "pause" : (r.emit === "RESUME" ? "resume" : ""));
     const sigTag = r.sig_in === "PAUSE" ? '<span class="tag pause">PAUSE</span>'
       : r.sig_in === "RESUME" ? '<span class="tag resume">RESUME</span>' : "";
-    const emitTag = r.emit === "PAUSE" ? '<span class="tag pause">PAUSE</span>'
-      : r.emit === "RESUME" ? '<span class="tag resume">RESUME</span>' : "";
-    return `<tr class="${cls}">
+    // 手动试配分页模式下，本拍发出的信号可点击：跳到信号送达拍（未送达则展示原因）
+    let emitTag = "";
+    if (r.emit === "PAUSE" || r.emit === "RESUME") {
+      const due = r.emit_due == null ? "" : r.emit_due;
+      const base = r.emit === "PAUSE" ? "pause" : "resume";
+      if (paged) {
+        emitTag = `<span class="tag ${base} link" data-emit="${r.emit}" data-due="${due}" title="点击跳到信号送达上游的拍">${r.emit}</span>`;
+      } else {
+        emitTag = `<span class="tag ${base}">${r.emit}</span>`;
+      }
+    }
+    return `<tr class="${cls}" data-tick="${r.tick}">
       <td><b>${r.tick}</b></td><td>${sigTag}</td>
       <td>${r.up_paused ? "暂停" : "发送"}</td>
       <td>${r.new_in}</td><td>${r.up_offered}</td><td>${r.up_sent}</td>
@@ -197,6 +232,10 @@ $("btn-search").addEventListener("click", async () => {
   clearErrors();
   const data = await postJSON("/api/search", collectParams());
   if (!data.ok) { showErrors(data.errors); return; }
+  // 自动搜索沿用完整回放，不启用分页控件
+  trialState = null;
+  $("replay-pager").classList.add("hidden");
+  $("replay-sigmsg").innerHTML = "";
   $("result-panel").classList.remove("hidden");
   $("replay-panel").classList.remove("hidden");
   if (data.feasible) {
@@ -208,7 +247,7 @@ $("btn-search").addEventListener("click", async () => {
     </div>`;
     $("result-body").innerHTML = metricsHtml(r, {L: data.L, H: data.H});
     $("replay-title").textContent = `逐拍回放（自动搜索结果：L=${data.L}, H=${data.H}）`;
-    $("replay-body").innerHTML = replayTable(r.replay);
+    $("replay-body").innerHTML = replayTable(r.replay, false);
     $("trial_L").value = data.L; $("trial_H").value = data.H;
   } else {
     const f = data.failure;
@@ -218,23 +257,122 @@ $("btn-search").addEventListener("click", async () => {
     $("result-body").innerHTML = metricsHtml(f, null)
       + `<p class="err" style="margin-top:10px">失败回放（最保守水线 L=${f.params.L}, H=${f.params.H}，首次丢帧发生在第 ${f.overflow_tick} 拍）：</p>`;
     $("replay-title").textContent = "失败逐拍回放";
-    $("replay-body").innerHTML = replayTable(f.replay);
+    $("replay-body").innerHTML = replayTable(f.replay, false);
   }
 });
 
-$("btn-trial").addEventListener("click", async () => {
-  clearErrors();
-  const body = Object.assign(collectParams(), {
-    low_watermark: $("trial_L").value, high_watermark: $("trial_H").value,
-  });
+// loadTrialPage：按本轮提交的参数请求指定页并渲染
+function showSigMsg(html) { $("replay-sigmsg").innerHTML = html ? `<div class="sigmsg">${html}</div>` : ""; }
+
+async function loadTrialPage(page) {
+  if (!trialState) return;
+  const body = Object.assign({}, trialState.params, { page });
   const data = await postJSON("/api/trial", body);
   if (!data.ok) { showErrors(data.errors); return; }
+  clearErrors();
+  const r = data.result;
+  trialState.page = r.page;
+  trialState.totalPages = r.total_pages;
+  trialState.horizon = r.horizon;
+  trialState.pageSize = r.page_size;
+  $("replay-title").textContent =
+    `逐拍回放（手动试配：L=${r.params.L}, H=${r.params.H}）`;
+  const emptyNote = r.replay.length === 0
+    ? `<p class="hint" style="margin:8px 0">本页拍区间（第 ${(r.page - 1) * r.page_size + 1}–${Math.min(r.page * r.page_size, r.horizon)} 拍）连续无事件（无上游进帧、出队、数据帧或信号收发），服务端已跨过整段空档，在途帧与信号按原拍到达。</p>`
+    : "";
+  $("replay-body").innerHTML = emptyNote + replayTable(r.replay, true);
+  const lo = (r.page - 1) * r.page_size + 1;
+  const hi = Math.min(r.page * r.page_size, r.horizon);
+  $("pg-info").textContent = `第 ${r.page} / ${r.total_pages} 页（拍 ${lo}–${hi}，回放止于第 ${r.horizon} 拍）`;
+  $("pg-size-note").textContent = `每页最多 ${r.page_size} 拍，仅返回本页回放行`;
+  $("pg-prev").disabled = (r.page <= 1);
+  $("pg-first").disabled = (r.page <= 1);
+  $("pg-next").disabled = (r.page >= r.total_pages);
+  $("pg-last").disabled = (r.page >= r.total_pages);
+  if (jumpTick != null) {
+    const row = $("replay-body").querySelector(`tr[data-tick="${jumpTick}"]`);
+    if (row) {
+      row.classList.add("flash");
+      if (typeof row.scrollIntoView === "function") row.scrollIntoView({block:"center", behavior:"smooth"});
+    }
+    jumpTick = null;
+  }
+}
+
+$("btn-trial").addEventListener("click", async () => {
+  clearErrors();
+  showSigMsg("");
+  const params = Object.assign(collectParams(), {
+    low_watermark: $("trial_L").value, high_watermark: $("trial_H").value,
+  });
+  const data = await postJSON("/api/trial", Object.assign({ page: 1 }, params));
+  if (!data.ok) { showErrors(data.errors); return; }
+  $("result-panel").classList.add("hidden");
   $("replay-panel").classList.remove("hidden");
+  $("replay-pager").classList.remove("hidden");
   const r = data.result;
   $("trial-body").innerHTML = metricsHtml(r, {L: r.params.L, H: r.params.H})
     + (r.reason ? `<p class="err" style="margin-top:8px">${escapeHtml(r.reason)}</p>` : "");
-  $("replay-title").textContent = `逐拍回放（手动试配：L=${r.params.L}, H=${r.params.H}）`;
-  $("replay-body").innerHTML = replayTable(r.replay);
+  trialState = {
+    params, page: r.page, totalPages: r.total_pages,
+    pageSize: r.page_size, horizon: r.horizon,
+  };
+  await loadTrialPage(1);
+});
+
+// 翻页与按拍号跳转：返回跨页加载的 Promise（同页跳转立即完成）
+$("pg-first").addEventListener("click", () => loadTrialPage(1));
+$("pg-prev").addEventListener("click", () => trialState && loadTrialPage(trialState.page - 1));
+$("pg-next").addEventListener("click", () => trialState && loadTrialPage(trialState.page + 1));
+$("pg-last").addEventListener("click", () => trialState && loadTrialPage(trialState.totalPages));
+function gotoTick(tick) {
+  if (!trialState) return Promise.resolve();
+  if (!Number.isInteger(tick) || tick < 1) { showErrors(["拍号必须是正整数"]); return Promise.resolve(); }
+  if (tick > trialState.horizon) {
+    showErrors([`拍号 ${tick} 超出实际终止拍 ${trialState.horizon}`]);
+    return Promise.resolve();
+  }
+  clearErrors();
+  showSigMsg("");
+  jumpTick = tick;
+  const page = Math.floor((tick - 1) / trialState.pageSize) + 1;
+  if (page === trialState.page) {
+    const row = $("replay-body").querySelector(`tr[data-tick="${tick}"]`);
+    if (row) {
+      row.classList.add("flash");
+      if (typeof row.scrollIntoView === "function") row.scrollIntoView({block:"center", behavior:"smooth"});
+    }
+    jumpTick = null;
+    return Promise.resolve();
+  }
+  return loadTrialPage(page);
+}
+$("pg-jump-btn").addEventListener("click", () => {
+  const v = parseInt($("pg-jump").value, 10);
+  gotoTick(v);
+});
+$("pg-jump").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    const v = parseInt($("pg-jump").value, 10);
+    gotoTick(v);
+  }
+});
+
+// 点回放中发出的 PAUSE / RESUME：跳到信号送达拍；仿真提前终止导致未送达时显示原因
+$("replay-body").addEventListener("click", async (ev) => {
+  const tag = ev.target.closest ? ev.target.closest("span[data-emit]") : null;
+  if (!tag || !trialState) return;
+  const emit = tag.getAttribute("data-emit");
+  const due = parseInt(tag.getAttribute("data-due"), 10);
+  clearErrors();
+  if (!Number.isInteger(due) || due > trialState.horizon) {
+    showSigMsg(`<b>${emit} 信号未能送达上游。</b>该信号本应在第 ${due || "?"} 拍到达，`
+      + `但仿真已在第 ${trialState.horizon} 拍提前终止（见上方失败诊断），`
+      + `信号还在链路延迟中，未及到达上游。`);
+    return;
+  }
+  await gotoTick(due);
+  showSigMsg(`本拍发出的 ${emit} 经 ${trialState.params.delay} 拍单程延迟，在第 ${due} 拍到达上游，已跳转到该拍。`);
 });
 
 function fillExample(vals) {

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
+
 from flask import Flask, jsonify, render_template, request
 
-from .simulator import find_waterlines, simulate
+from .simulator import PAGE_SIZE, find_waterlines, simulate
 
 app = Flask(__name__)
 
@@ -12,6 +14,7 @@ MAX_CAPACITY = 5000
 MAX_ARRIVAL_LEN = 200
 MAX_ARRIVAL_VALUE = 100000
 MAX_RATE = 100000
+MAX_PAGE = 10 ** 6
 
 
 def _parse_params(data: dict) -> dict:
@@ -127,7 +130,33 @@ def api_trial():
             "errors": [f"水线必须满足 0 <= L < H <= 容量 {p['C']}，收到 L={L}, H={H}"],
         }), 400
 
+    # 可选 page（1 起）：不传则按原格式返回完整逐拍回放；
+    # 传了则只生成并传回该页（每页 PAGE_SIZE 拍，按拍号定页）的回放行。
+    page = None
+    if data.get("page") is not None:
+        try:
+            page = int(data.get("page"))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "errors": ["页码 page 必须是正整数"]}), 400
+        if not 1 <= page <= MAX_PAGE:
+            return jsonify({"ok": False, "errors": [f"页码 page 必须在 [1, {MAX_PAGE}] 之间"]}), 400
+
     r = simulate(
-        p["C"], p["S"], p["R"], p["D"], p["arrivals"], L=L, H=H, capture=True
+        p["C"], p["S"], p["R"], p["D"], p["arrivals"], L=L, H=H,
+        capture=True, page=page, page_size=PAGE_SIZE,
     )
-    return jsonify({"ok": True, "result": _sim_payload(r)})
+    payload = _sim_payload(r)
+    if page is None:
+        # 原格式：完整回放，保持既有调用方行为
+        return jsonify({"ok": True, "result": payload})
+
+    total_pages = max(1, math.ceil(r.horizon / PAGE_SIZE))
+    if page > total_pages:
+        return jsonify({
+            "ok": False,
+            "errors": [f"页码 {page} 超出总页数 {total_pages}（仿真止于第 {r.horizon} 拍）"],
+        }), 400
+    payload["page"] = page
+    payload["page_size"] = PAGE_SIZE
+    payload["total_pages"] = total_pages
+    return jsonify({"ok": True, "result": payload})

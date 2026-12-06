@@ -1,8 +1,10 @@
 """仿真核心与 HTTP 接口的单元测试。"""
 
+import math
+
 import pytest
 
-from app.simulator import find_waterlines, simulate
+from app.simulator import PAGE_SIZE, find_waterlines, simulate
 from app.web import app
 
 
@@ -125,6 +127,172 @@ def test_no_pause_needed_when_drain_keeps_up():
     assert r.feasible
     assert r.pause_events == 0
     assert r.dropped == 0
+
+
+# ---------- 分页回放与空档快进 ----------
+
+def _key_metrics(r):
+    return (r.feasible, r.dropped, r.peak_queue, r.pause_events,
+            r.last_dequeue_tick, r.horizon, r.reason, r.overflow_tick)
+
+
+def test_paged_replay_metrics_and_rows_match_full_simulation():
+    # 各页用相同参数重跑：整轮指标、终止拍与逐拍字段必须与原仿真一致
+    kw = dict(C=12, S=3, R=1, D=4, arrivals=[8, 0, 0, 6, 0, 0, 4], L=0, H=2)
+    full = simulate(**kw, capture=True)
+    pages = math.ceil(full.horizon / PAGE_SIZE)
+    stitched = []
+    for pg in range(1, pages + 1):
+        pr = simulate(**kw, capture=True, page=pg, page_size=PAGE_SIZE)
+        assert _key_metrics(pr) == _key_metrics(full)
+        lo, hi = (pg - 1) * PAGE_SIZE + 1, pg * PAGE_SIZE
+        # 窗口内的回放行与全量回放逐行相等（字段完全一致）
+        assert pr.replay == [row for row in full.replay if lo <= row["tick"] <= hi]
+        assert len(pr.replay) <= PAGE_SIZE
+        stitched.extend(pr.replay)
+    # 窗口内行不丢；窗口外只少空拍，所有保留行的拍号/字段与全量一致
+    full_by_tick = {row["tick"]: row for row in full.replay}
+    for row in stitched:
+        assert full_by_tick[row["tick"]] == row
+    assert all(row["tick"] <= full.horizon for row in stitched)
+
+
+def test_idle_span_outside_page_is_jumped_frames_and_signals_keep_timing():
+    # 两批帧间隔 500 拍空窗、D=60。语义：
+    #  - 所查页窗口「之前」的连续空拍被整体快进（不逐拍空转、不生成行）；
+    #  - 所查页窗口内的每一拍照常逐拍保留（含窗口内的空拍）；
+    #  - 在途帧与挂起信号仍按原登记拍到达。
+    arr = [5] + [0] * 500 + [5]
+    kw = dict(C=50, S=2, R=1, D=60, arrivals=arr, L=0, H=2)
+    full = simulate(**kw, capture=True)
+    total_pages = math.ceil(full.horizon / PAGE_SIZE)
+    assert total_pages == 4
+    page_rows = {}
+    for pg in range(1, total_pages + 1):
+        pr = simulate(**kw, capture=True, page=pg)
+        assert _key_metrics(pr) == _key_metrics(full)
+        # 每页窗口内的行与全量回放对应窗口逐行相等，且行数不超过页大小
+        lo, hi = (pg - 1) * PAGE_SIZE + 1, pg * PAGE_SIZE
+        assert pr.replay == [row for row in full.replay if lo <= row["tick"] <= hi]
+        assert len(pr.replay) <= PAGE_SIZE
+        page_rows[pg] = pr.replay
+
+    # 第 2 页（201-400 拍）整页落在空窗内：窗口内空拍逐拍保留，但全是空拍
+    assert page_rows[2]
+    assert all(
+        row["sig_in"] == "" and row["link_in"] == 0 and row["new_in"] == 0
+        and row["deq"] == 0 and row["emit"] == ""
+        for row in page_rows[2]
+    )
+    # 第 3 页从窗口首拍 401 开始（窗口之前 201-400 的空档已被快进，未逐拍空转）
+    assert page_rows[3][0]["tick"] == 401
+    # 在途帧按原拍到达：第二批首帧 t502 发出，t562 到达，不被快进打乱
+    t562 = next(row for row in page_rows[3] if row["tick"] == 562)
+    assert t562["link_in"] == 2
+    # 信号按原拍送达：找到一次 PAUSE 发出与它的送达拍，送达行确实存在且状态切换
+    emit = next(row for row in full.replay if row["emit"] == "PAUSE")
+    page_of_due = math.ceil(emit["emit_due"] / PAGE_SIZE)
+    due_row = next(row for row in page_rows[page_of_due]
+                   if row["tick"] == emit["emit_due"])
+    assert due_row["sig_in"] == "PAUSE"
+    assert due_row["up_paused"] is True
+
+
+def test_idle_gap_before_requested_window_is_fast_forwarded():
+    # 直接请求靠后的页：窗口之前的整段空窗不生成回放行、不逐拍空转，
+    # 仿真直接跳到窗口首拍；指标仍与完整仿真一致。
+    kw = dict(C=10, S=1, R=1, D=300, arrivals=[1], L=0, H=1)
+    full = simulate(**kw, capture=True)
+    # 第 2 页窗口为 201-400；第 2..200 拍既无进帧也无到达，属窗口前空窗
+    p2 = simulate(**kw, capture=True, page=2)
+    assert _key_metrics(p2) == _key_metrics(full)
+    assert p2.replay  # 窗口内仍逐拍保留
+    assert p2.replay[0]["tick"] == 201
+    # 窗口之前的空拍（2..200）不出现在任何返回行里
+    assert all(row["tick"] >= 201 for row in p2.replay)
+
+
+def test_page_window_keeps_idle_ticks_inside():
+    # 窗口内的空拍不做快进（每页最多 200 拍，窗口内逐拍保留）
+    kw = dict(C=10, S=1, R=1, D=50, arrivals=[1], L=0, H=1)
+    full = simulate(**kw, capture=True)
+    p1 = simulate(**kw, capture=True, page=1)
+    assert [r["tick"] for r in p1.replay] == list(range(1, min(PAGE_SIZE, full.horizon) + 1))
+    assert len(p1.replay) <= PAGE_SIZE
+
+
+def test_undelivered_signal_when_simulation_terminates_early():
+    # 长延迟 + 小容量：第 11 拍丢帧终止，PAUSE 在 t11 发出、t21 才到，永远送不到
+    r = simulate(C=3, S=5, R=1, D=10, arrivals=[8], L=0, H=1, page=1)
+    assert r.feasible is False and r.dropped > 0
+    emitted = [(row["tick"], row["emit_due"]) for row in r.replay if row["emit"]]
+    assert emitted
+    assert all(due > r.horizon for _, due in emitted)
+    # 失败诊断仍然完整（单拍到达超过容量的必然丢帧诊断）
+    assert r.reason and ("容量" in r.reason or "在途" in r.reason)
+
+
+def test_r_zero_never_jumps_and_replay_matches_full():
+    # R=0 保留逐拍稳态提前终止语义，分页结果与全量逐行一致
+    kw = dict(C=50, S=3, R=0, D=1, arrivals=[2, 2, 2], L=0, H=1)
+    full = simulate(**kw, capture=True)
+    paged = simulate(**kw, capture=True, page=1)
+    assert paged.replay == full.replay
+    assert paged.horizon == full.horizon
+    assert "永远无法排空" in paged.reason
+
+
+def test_invalid_page_rejected():
+    with pytest.raises(ValueError):
+        simulate(C=8, S=3, R=1, D=2, arrivals=[4, 6], L=0, H=1, page=0)
+
+
+def test_trial_api_paged_and_full_formats(client):
+    body = dict(capacity=12, send_rate=3, drain_rate=1, delay=4,
+                arrivals="8,0,0,6,0,0,4", low_watermark=0, high_watermark=2)
+    # 不传 page：原格式完整回放
+    full_resp = client.post("/api/trial", json=body)
+    full_data = full_resp.get_json()
+    assert full_resp.status_code == 200 and full_data["ok"]
+    assert "page" not in full_data["result"]
+    full = full_data["result"]
+    assert len(full["replay"]) == full["horizon"]
+
+    # 传 page：只回该页，带分页元数据
+    p1_resp = client.post("/api/trial", json=dict(body, page=1))
+    p1 = p1_resp.get_json()["result"]
+    assert p1_resp.status_code == 200
+    assert p1["page"] == 1 and p1["page_size"] == PAGE_SIZE
+    assert p1["total_pages"] == math.ceil(full["horizon"] / PAGE_SIZE)
+    assert len(p1["replay"]) <= PAGE_SIZE
+    # 整轮指标与完整回放一致
+    for k in ("feasible", "dropped", "peak_queue", "pause_events",
+              "last_dequeue_tick", "horizon", "reason", "overflow_tick"):
+        assert p1[k] == full[k]
+    expected = [row for row in full["replay"] if row["tick"] <= PAGE_SIZE]
+    assert p1["replay"] == expected
+
+    # 页越界返回 400
+    bad = client.post("/api/trial", json=dict(body, page=p1["total_pages"] + 1))
+    assert bad.status_code == 400
+    assert bad.get_json()["ok"] is False
+
+
+def test_trial_api_long_delay_page_contains_only_queried_rows(client):
+    # 长延迟（D=300）把信号/数据送达推到第 2 页之后：前端翻页只拿到本页行，
+    # 服务端不把整轮回放塞回来；到达序列遵守最多 200 拍的输入约束
+    body = dict(capacity=50, send_rate=2, drain_rate=1, delay=300,
+                arrivals=",".join(["5"] + ["0"] * 199),
+                low_watermark=0, high_watermark=2)
+    resp = client.post("/api/trial", json=dict(body, page=2))
+    data = resp.get_json()
+    assert resp.status_code == 200 and data["ok"]
+    r = data["result"]
+    assert r["page"] == 2 and r["total_pages"] >= 2
+    # 只回第 2 页窗口（201-400 拍）的行，窗口之前的空拍不在返回内容里
+    assert all(row["tick"] > PAGE_SIZE for row in r["replay"])
+    assert len(r["replay"]) <= PAGE_SIZE
+    assert r["horizon"] > PAGE_SIZE   # 整轮指标仍覆盖全仿真
 
 
 # ---------- HTTP 接口 ----------

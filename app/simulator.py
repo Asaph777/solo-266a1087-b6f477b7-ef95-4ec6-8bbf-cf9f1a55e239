@@ -11,6 +11,11 @@
    信号同样经过 D 拍单程延迟后才到达上游。
 
 数据帧与控制信号使用同一个单程延迟 D，符合题目「都按该延迟到达」的要求。
+
+分页回放（page/page_size）：长延迟场景下相邻事件之间可能隔着大量空拍。
+分页模式下，落在所查页窗口之外的连续空拍会被整体快进（直接跳到下一事件
+拍），在途帧与挂起信号仍按原登记拍到达，因此逐拍字段、整轮指标、终止拍与
+失败诊断与逐拍仿真完全一致；窗口内的每一拍照常逐拍生成回放行。
 """
 
 from __future__ import annotations
@@ -20,6 +25,9 @@ from typing import Optional
 
 PAUSE = "PAUSE"
 RESUME = "RESUME"
+
+# 手动试配回放每页最多拍数（也是服务端单次生成/传回的回放行上限）
+PAGE_SIZE = 200
 
 
 @dataclass
@@ -45,6 +53,22 @@ class SimResult:
     replay: list[dict] = field(default_factory=list)
 
 
+def _next_event_tick(
+    t: int,
+    in_flight: dict[int, int],
+    signals: dict[int, str],
+    arrivals: list[int],
+) -> Optional[int]:
+    """返回 t 之后第一个「有事发生」的拍：在途帧到达、信号到达或新帧进入上游。"""
+    candidates = [k for k in in_flight.keys() if k > t]
+    candidates += [k for k in signals.keys() if k > t]
+    for k in range(t + 1, len(arrivals) + 1):
+        if arrivals[k - 1] > 0:
+            candidates.append(k)
+            break
+    return min(candidates) if candidates else None
+
+
 def simulate(
     C: int,
     S: int,
@@ -56,23 +80,38 @@ def simulate(
     capture: bool = True,
     max_ticks: Optional[int] = None,
     queue_capacity_override: Optional[int] = None,
+    page: Optional[int] = None,
+    page_size: int = PAGE_SIZE,
 ) -> SimResult:
     """跑一次完整仿真。
 
     capture=False 时不保留逐拍回放，搜索水线时用来降低开销。
     queue_capacity_override 用于「无限队列」诊断：把容量临时改大，
     测出无损所需的最小队列峰值。
+
+    page 不为 None 时启用分页模式：仿真照常跑到实际终止拍（指标与诊断覆盖
+    整轮），但只保留第 page 页（每页 page_size 拍，按拍号定页）窗口内的
+    回放行；窗口之外的连续空拍直接快进到下一事件拍，不逐拍空转。
     """
     if not (0 <= L < H):
         raise ValueError("水线必须满足 0 <= 低水线 L < 高水线 H")
     cap = C if queue_capacity_override is None else queue_capacity_override
     if H > cap:
         raise ValueError("高水线 H 不能超过队列容量")
+    if page is not None and page < 1:
+        raise ValueError("页码 page 必须 >= 1")
 
     total = sum(arrivals)
     if max_ticks is None:
         # R>=1 时每拍至少出队 1 帧，这个上界足够宽松
         max_ticks = len(arrivals) + 2 * D + total + 100
+
+    # 分页回放的拍号窗口（闭区间）
+    win_lo: Optional[int] = None
+    win_hi: Optional[int] = None
+    if page is not None:
+        win_lo = (page - 1) * page_size + 1
+        win_hi = page * page_size
 
     q = 0                       # 交换机接收队列当前占用
     up_backlog = 0              # 上游滞留（暂停期间未发出）的帧
@@ -86,10 +125,44 @@ def simulate(
     last_deq_tick: Optional[int] = None
     dequeued_total = 0
     overflow_tick: Optional[int] = None
+    max_link_in = 0             # 单拍到达峰值（跨整轮统计，供丢帧诊断）
     replay: list[dict] = []
 
     t = 1
     while t <= max_ticks:
+        # 分页模式下的空档快进：仅在回放窗口之外、且整拍确定无任何事件时
+        # 跳过。空拍条件：本拍无信号到达、无在途帧到达、无新帧进入上游，
+        # 队列与上游滞留都已空（故本拍也不会出队或触发水线信号）。
+        # R=0 不做快进，保留其稳态提前终止的逐拍语义。
+        if (
+            page is not None
+            and not (win_lo <= t <= win_hi)
+            and R >= 1
+            and signals.get(t) is None
+            and in_flight.get(t, 0) == 0
+            and (t > len(arrivals) or arrivals[t - 1] == 0)
+            and q == 0
+            and up_backlog == 0
+        ):
+            nxt = _next_event_tick(t, in_flight, signals, arrivals)
+            if nxt is None:
+                t = max_ticks + 1
+                break
+            # 绝不能越过所查窗口的边界：窗口起点之前只跳到下一事件拍；
+            # 一旦下一事件已进入/越过窗口，就落到窗口首拍，让窗口内的
+            # 每一拍照常逐拍处理（含窗口内的空拍）。
+            if nxt >= win_lo:
+                nxt = win_lo
+            # 严格前向保证：nxt 必须晚于当前拍，否则放弃快进逐拍推进
+            # （正常情况下 _next_event_tick 只返回 t 之后的事件拍）。
+            if nxt <= t:
+                t += 1
+                continue
+            t = min(nxt, max_ticks + 1)
+            if t > max_ticks:
+                break
+            continue
+
         # 1. 控制信号到达上游，上游切换状态
         sig = signals.pop(t, None)
         if sig is not None:
@@ -109,6 +182,8 @@ def simulate(
 
         # 3. 数据帧到达交换机，入队，装不下记丢帧
         link_in = in_flight.pop(t, 0)
+        if link_in > max_link_in:
+            max_link_in = link_in
         q_before_in = q
         room = cap - q
         accepted = min(link_in, room)
@@ -143,7 +218,8 @@ def simulate(
             signals[emit_due] = RESUME
             sw_paused = False
 
-        if capture:
+        # 分页模式只捕获窗口内的回放行；非分页模式逐拍全量保留
+        if capture and (page is None or win_lo <= t <= win_hi):
             replay.append(
                 {
                     "tick": t,
@@ -172,7 +248,8 @@ def simulate(
                 C, S, R, D, L, H, arrivals,
                 feasible=False, dropped=dropped, peak_queue=peak,
                 pause_events=pause_events, last_dequeue_tick=last_deq_tick,
-                horizon=t, reason=_drop_reason(replay, cap),
+                horizon=t,
+                reason=_drop_reason(t, link_in, q_before_in, cap, max_link_in),
                 overflow_tick=overflow_tick, replay=replay,
             )
 
@@ -227,20 +304,18 @@ def simulate(
     )
 
 
-def _drop_reason(replay: list[dict], cap: int) -> str:
-    if not replay:
-        return "发生丢帧"
-    row = replay[-1]
-    max_link = max(r["link_in"] for r in replay)
-    if max_link > cap:
+def _drop_reason(
+    tick: int, link_in: int, q_before_in: int, cap: int, max_link_in: int
+) -> str:
+    if max_link_in > cap:
         return (
-            f"第 {row['tick']} 拍有 {row['link_in']} 帧同时到达接收队列，"
-            f"超过队列容量 {cap}：单拍到达峰值 {max_link} > 容量，"
+            f"第 {tick} 拍有 {link_in} 帧同时到达接收队列，"
+            f"超过队列容量 {cap}：单拍到达峰值 {max_link_in} > 容量，"
             "PFC 无法在一帧之内腾出纳管空间，必然丢帧。"
         )
     return (
-        f"第 {row['tick']} 拍到达 {row['link_in']} 帧时队列已占用 "
-        f"{row['q_before_in']} 帧、仅剩 {cap - row['q_before_in']} 个空位"
+        f"第 {tick} 拍到达 {link_in} 帧时队列已占用 "
+        f"{q_before_in} 帧、仅剩 {cap - q_before_in} 个空位"
         f"（容量 {cap}）：暂停信号经链路延迟到达上游之前，"
         "链路上的在途帧仍会持续到达并堆满队列。"
     )
